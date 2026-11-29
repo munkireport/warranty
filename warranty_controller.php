@@ -16,6 +16,10 @@ class Warranty_controller extends Module_controller
 
     public function admin()
     {
+        if (! $this->authorized('global')) {
+            die('You need to be admin');
+        }
+
         require $this->module_path . '/warranty_upload.php';
         $uploader = new Warranty_upload;
         $obj = new View();
@@ -24,12 +28,390 @@ class Warranty_controller extends Module_controller
 
     public function update_status()
     {
+        if (! $this->authorized('global')) {
+            jsonView(['error' => 'Not authorized'], 403);
+            return;
+        }
+        if (isset($_SERVER['REQUEST_METHOD']) && $_SERVER['REQUEST_METHOD'] !== 'POST') {
+            jsonView(['error' => 'POST required'], 405);
+            return;
+        }
+
         jsonView(
             [
                 'updated' => Warranty_model::where('end_date', '<', date('Y-m-d'))
                     ->where('warranty.status', '!=', 'Expired')
+                    ->filter()
                     ->update(['warranty.status' => 'Expired'])
             ]
+        );
+    }
+
+    /**
+     * Return age source usage counts for admin visibility.
+     *
+     * @return void
+     */
+    public function age_source_stats()
+    {
+        $conn = Warranty_model::getConnectionResolver()->connection();
+        $schema = $conn->getSchemaBuilder();
+        $hasAgeFields = $schema->hasColumn('warranty', 'age_source')
+            && $schema->hasColumn('warranty', 'age_bucket');
+
+        if (! $hasAgeFields) {
+            jsonView([
+                'available' => false,
+                'message' => 'Age fields are not available yet. Run migrations first.',
+            ]);
+            return;
+        }
+
+        $rows = Warranty_model::selectRaw('warranty.age_source as age_source, count(*) as count')
+            ->filter()
+            ->groupBy('warranty.age_source')
+            ->orderBy('count', 'desc')
+            ->get()
+            ->toArray();
+
+        $unknownCount = Warranty_model::where('warranty.age_bucket', 'Unknown')
+            ->filter()
+            ->count();
+
+        jsonView([
+            'available' => true,
+            'rows' => $rows,
+            'unknown_count' => $unknownCount,
+        ]);
+    }
+
+    /**
+     * Return a sanity report for contradictory warranty rows without AppleCare data.
+     *
+     * @return void
+     */
+    public function data_sanity_stats()
+    {
+        $rows = Warranty_model::selectRaw('warranty.serial_number as serial_number, warranty.purchase_date as purchase_date, warranty.est_mfg_date as est_mfg_date, warranty.end_date as end_date, warranty.status as status, machine.computer_name as computer_name')
+            ->leftJoin('machine', 'machine.serial_number', '=', 'warranty.serial_number')
+            ->filter()
+            ->get()
+            ->toArray();
+
+        $serials = array_values(array_unique(array_filter(array_column($rows, 'serial_number'))));
+        $applecareSerials = [];
+        $conn = Warranty_model::getConnectionResolver()->connection();
+        $schema = $conn->getSchemaBuilder();
+        if (!empty($serials) && $schema->hasTable('applecare')) {
+            $applecareSerials = $conn->table('applecare')
+                ->whereIn('serial_number', $serials)
+                ->whereNotNull('serial_number')
+                ->distinct()
+                ->pluck('serial_number')
+                ->toArray();
+        }
+        $applecareSerialSet = array_flip($applecareSerials);
+
+        $mismatches = [];
+        $ruleCounts = [];
+        $todayTs = strtotime(date('Y-m-d'));
+        foreach ($rows as $row) {
+            $serial = $row['serial_number'] ?? '';
+            if (!$serial || isset($applecareSerialSet[$serial])) {
+                continue;
+            }
+
+            $mfgDate = $row['est_mfg_date'] ?? null;
+            $purchaseDate = $row['purchase_date'] ?? null;
+            $endDate = $row['end_date'] ?? null;
+            $status = strtoupper(trim((string) ($row['status'] ?? '')));
+
+            $mfgTs = (!empty($mfgDate) && $mfgDate !== 'Unknown') ? strtotime($mfgDate) : false;
+            $purchaseTs = (!empty($purchaseDate) && $purchaseDate !== 'Unknown') ? strtotime($purchaseDate) : false;
+            $endTs = (!empty($endDate) && $endDate !== 'Unknown') ? strtotime($endDate) : false;
+
+            $reasons = [];
+            if (!empty($mfgDate) && $mfgDate !== 'Unknown' && $mfgTs === false) {
+                $reasons[] = 'invalid_est_mfg_date';
+            }
+            if (!empty($purchaseDate) && $purchaseDate !== 'Unknown' && $purchaseTs === false) {
+                $reasons[] = 'invalid_purchase_date';
+            }
+            if (!empty($endDate) && $endDate !== 'Unknown' && $endTs === false) {
+                $reasons[] = 'invalid_end_date';
+            }
+
+            if ($mfgTs !== false && $endTs !== false && $endTs < $mfgTs) {
+                $reasons[] = 'end_before_est_mfg';
+            }
+            if ($mfgTs !== false && $purchaseTs !== false && $purchaseTs < $mfgTs) {
+                $reasons[] = 'purchase_before_est_mfg';
+            }
+            if ($purchaseTs !== false && $endTs !== false && $purchaseTs > $endTs) {
+                $reasons[] = 'purchase_after_end';
+            }
+
+            $supportedStatuses = ['SUPPORTED', 'APPLECARE', 'LIMITED WARRANTY'];
+            if (in_array($status, $supportedStatuses, true) && $endTs !== false && $endTs < $todayTs) {
+                $reasons[] = 'status_supported_but_end_in_past';
+            }
+            if ($status === 'EXPIRED' && $endTs !== false && $endTs >= $todayTs) {
+                $reasons[] = 'status_expired_but_end_in_future';
+            }
+
+            if (empty($reasons)) {
+                continue;
+            }
+
+            foreach ($reasons as $reason) {
+                $ruleCounts[$reason] = ($ruleCounts[$reason] ?? 0) + 1;
+                $yearsGap = null;
+                if ($mfgTs !== false && $endTs !== false) {
+                    $yearsGap = round(($mfgTs - $endTs) / (365.25 * 24 * 60 * 60), 1);
+                }
+                $mismatches[] = [
+                    'rule' => $reason,
+                    'serial_number' => $serial,
+                    'computer_name' => $row['computer_name'] ?? '',
+                    'status' => $row['status'] ?? '',
+                    'est_mfg_date' => $mfgDate,
+                    'purchase_date' => $purchaseDate,
+                    'end_date' => $endDate,
+                    'years_gap' => $yearsGap,
+                ];
+            }
+        }
+
+        usort($mismatches, function ($a, $b) {
+            return ($b['years_gap'] <=> $a['years_gap']);
+        });
+
+        jsonView([
+            'scanned' => count($rows),
+            'mismatch_count' => count($mismatches),
+            'rule_counts' => $ruleCounts,
+            'sample' => array_slice($mismatches, 0, 25),
+        ]);
+    }
+
+    /**
+     * Fix no-AppleCare mismatches by clearing stale warranty dates and setting status Unknown.
+     *
+     * @return void
+     */
+    public function fix_no_applecare_mismatches()
+    {
+        if (! $this->authorized('global')) {
+            jsonView(['success' => false, 'message' => 'Not authorized'], 403);
+            return;
+        }
+        if (isset($_SERVER['REQUEST_METHOD']) && $_SERVER['REQUEST_METHOD'] !== 'POST') {
+            jsonView(['success' => false, 'message' => 'POST required'], 405);
+            return;
+        }
+
+        $rows = Warranty_model::selectRaw('warranty.id as id, warranty.serial_number as serial_number, warranty.purchase_date as purchase_date, warranty.est_mfg_date as est_mfg_date, warranty.end_date as end_date, warranty.status as status')
+            ->filter()
+            ->get()
+            ->toArray();
+
+        $serials = array_values(array_unique(array_filter(array_column($rows, 'serial_number'))));
+        $applecareSerials = [];
+        $conn = Warranty_model::getConnectionResolver()->connection();
+        $schema = $conn->getSchemaBuilder();
+        if (!empty($serials) && $schema->hasTable('applecare')) {
+            $applecareSerials = $conn->table('applecare')
+                ->whereIn('serial_number', $serials)
+                ->whereNotNull('serial_number')
+                ->distinct()
+                ->pluck('serial_number')
+                ->toArray();
+        }
+        $applecareSerialSet = array_flip($applecareSerials);
+
+        $todayTs = strtotime(date('Y-m-d'));
+        $updated = 0;
+        $matched = 0;
+
+        foreach ($rows as $row) {
+            $serial = $row['serial_number'] ?? '';
+            if (!$serial || isset($applecareSerialSet[$serial])) {
+                continue;
+            }
+
+            $mfgDate = $row['est_mfg_date'] ?? null;
+            $purchaseDate = $row['purchase_date'] ?? null;
+            $endDate = $row['end_date'] ?? null;
+            $status = strtoupper(trim((string) ($row['status'] ?? '')));
+
+            $mfgTs = (!empty($mfgDate) && $mfgDate !== 'Unknown') ? strtotime($mfgDate) : false;
+            $purchaseTs = (!empty($purchaseDate) && $purchaseDate !== 'Unknown') ? strtotime($purchaseDate) : false;
+            $endTs = (!empty($endDate) && $endDate !== 'Unknown') ? strtotime($endDate) : false;
+
+            $hasMismatch = false;
+            if (!empty($mfgDate) && $mfgDate !== 'Unknown' && $mfgTs === false) {
+                $hasMismatch = true;
+            }
+            if (!empty($purchaseDate) && $purchaseDate !== 'Unknown' && $purchaseTs === false) {
+                $hasMismatch = true;
+            }
+            if (!empty($endDate) && $endDate !== 'Unknown' && $endTs === false) {
+                $hasMismatch = true;
+            }
+            if ($mfgTs !== false && $endTs !== false && $endTs < $mfgTs) {
+                $hasMismatch = true;
+            }
+            if ($mfgTs !== false && $purchaseTs !== false && $purchaseTs < $mfgTs) {
+                $hasMismatch = true;
+            }
+            if ($purchaseTs !== false && $endTs !== false && $purchaseTs > $endTs) {
+                $hasMismatch = true;
+            }
+
+            $supportedStatuses = ['SUPPORTED', 'APPLECARE', 'LIMITED WARRANTY'];
+            if (in_array($status, $supportedStatuses, true) && $endTs !== false && $endTs < $todayTs) {
+                $hasMismatch = true;
+            }
+            if ($status === 'EXPIRED' && $endTs !== false && $endTs >= $todayTs) {
+                $hasMismatch = true;
+            }
+
+            if (!$hasMismatch) {
+                continue;
+            }
+
+            $matched++;
+            $changes = [];
+            if (($row['purchase_date'] ?? null) !== null) {
+                $changes['purchase_date'] = null;
+            }
+            if (($row['end_date'] ?? null) !== null) {
+                $changes['end_date'] = null;
+            }
+            if (($row['status'] ?? null) !== 'Unknown') {
+                $changes['status'] = 'Unknown';
+            }
+
+            if (!empty($changes)) {
+                Warranty_model::where('id', $row['id'])->update($changes);
+                $updated++;
+            }
+        }
+
+        jsonView([
+            'success' => true,
+            'scanned' => count($rows),
+            'matched' => $matched,
+            'updated' => $updated,
+        ]);
+    }
+
+    /**
+     * Rebuild derived warranty fields for current scope.
+     *
+     * AppleCare wins when available:
+     * - est_mfg_date from earliest AppleCare startDateTime
+     * - status/end_date from the current AppleCare coverage row
+     * - age_* derived from AppleCare startDateTime fallback chain
+     *
+     * @return void
+     */
+    public function rebuild_age_fields()
+    {
+        if (! $this->authorized('global')) {
+            jsonView(['success' => false, 'message' => 'Not authorized'], 403);
+            return;
+        }
+        if (isset($_SERVER['REQUEST_METHOD']) && $_SERVER['REQUEST_METHOD'] !== 'POST') {
+            jsonView(['success' => false, 'message' => 'POST required'], 405);
+            return;
+        }
+
+        $conn = Warranty_model::getConnectionResolver()->connection();
+        $schema = $conn->getSchemaBuilder();
+        $hasAgeFields = $schema->hasColumn('warranty', 'age_years')
+            && $schema->hasColumn('warranty', 'age_bucket')
+            && $schema->hasColumn('warranty', 'age_source')
+            && $schema->hasColumn('warranty', 'age_reference_date');
+
+        $select = 'warranty.id as id, warranty.serial_number as serial_number, warranty.status as status, warranty.end_date as end_date, warranty.est_mfg_date as est_mfg_date, warranty.purchase_date as purchase_date';
+        if ($hasAgeFields) {
+            $select .= ', warranty.age_years as age_years, warranty.age_bucket as age_bucket, warranty.age_source as age_source, warranty.age_reference_date as age_reference_date';
+        }
+
+        $items = Warranty_model::selectRaw($select)
+            ->filter()
+            ->get()
+            ->toArray();
+
+        $serials = array_values(array_unique(array_filter(array_column($items, 'serial_number'))));
+        $applecareStartDates = $this->getApplecareStartDateMap($serials);
+        $applecareStatusData = $this->getApplecareCurrentCoverageMap($serials);
+        $now = date_create();
+        $updated = 0;
+
+        foreach ($items as $item) {
+            $computed = $this->resolveWarrantyAgeData($item, $applecareStartDates, $now);
+            $updateData = [];
+            $serialNumber = $item['serial_number'] ?? '';
+
+            if ($serialNumber && !empty($applecareStartDates[$serialNumber])) {
+                $applecareStartDate = date('Y-m-d', strtotime($applecareStartDates[$serialNumber]));
+                $applecareEstimatedMfgDate = date('Y-m-d', strtotime($applecareStartDate . ' - 7 days'));
+                if (($item['est_mfg_date'] ?? null) !== $applecareEstimatedMfgDate) {
+                    $updateData['est_mfg_date'] = $applecareEstimatedMfgDate;
+                }
+                if (($item['purchase_date'] ?? null) !== $applecareStartDate) {
+                    $updateData['purchase_date'] = $applecareStartDate;
+                }
+            }
+
+            if ($serialNumber && !empty($applecareStatusData[$serialNumber])) {
+                $statusData = $applecareStatusData[$serialNumber];
+                if (($item['status'] ?? null) !== $statusData['status']) {
+                    $updateData['status'] = $statusData['status'];
+                }
+                if (($item['end_date'] ?? null) !== $statusData['end_date']) {
+                    $updateData['end_date'] = $statusData['end_date'];
+                }
+            }
+
+            if ($hasAgeFields) {
+                if ((isset($item['age_years']) ? (string) $item['age_years'] : null) !== (isset($computed['age_years']) ? (string) $computed['age_years'] : null)) {
+                    $updateData['age_years'] = $computed['age_years'];
+                }
+                if (($item['age_bucket'] ?? null) !== $computed['age_bucket']) {
+                    $updateData['age_bucket'] = $computed['age_bucket'];
+                }
+                if (($item['age_source'] ?? null) !== $computed['age_source']) {
+                    $updateData['age_source'] = $computed['age_source'];
+                }
+                if (($item['age_reference_date'] ?? null) !== $computed['age_reference_date']) {
+                    $updateData['age_reference_date'] = $computed['age_reference_date'];
+                }
+            }
+
+            if (!empty($updateData)) {
+                Warranty_model::where('id', $item['id'])->update($updateData);
+                $updated++;
+            }
+        }
+
+        jsonView([
+            'success' => true,
+            'scanned' => count($items),
+            'updated' => $updated,
+            'age_fields_present' => $hasAgeFields,
+        ]);
+    }
+
+    public function report($serial_number = '')
+    {
+        jsonView(
+            Warranty_model::where('warranty.serial_number', $serial_number)
+                ->filter()
+                ->first()
+                ->toArray()
         );
     }
 
@@ -65,7 +447,7 @@ class Warranty_controller extends Module_controller
                 $mfg_date = date('Y-m-d', strtotime($strtime));
             } else if (strlen($serial_number) == 12) {
 
-                // These arrarys should never change
+                // These arrary should never change
                 $macs_2020 = array("MacBookAir9,1", "MacBookAir10,1", "MacBookPro16,3", "MacBookPro16,2", "MacBookPro17,1", "MacBookPro18,1", "MacBookPro18,2", "MacBookPro18,3", "MacBookPro18,4", "iMac20,1", "iMac20,2", "iMac21,1", "iMac21,2", "Macmini9,1");
                 $macs_2010_2020 = array("MacBookAir8,2", "MacBookPro16,1", "MacBookPro16,4", "MacBookPro15,4", "MacBookPro15,2", "MacBookPro18,2", "MacBookPro18,3", "iMacPro1,1", "iMac18,1", "iMac19,1", "iMac19,2", "Macmini8,1", "MacPro7,1");
 
@@ -99,7 +481,7 @@ class Warranty_controller extends Module_controller
 
         jsonView(['date' => $mfg_date]);
     }
-
+    
     /**
      * Get Warranty statistics
      *
@@ -150,51 +532,270 @@ class Warranty_controller extends Module_controller
      **/
     public function age()
     {
-
         $ages = [];
         $out = [];
+        $pendingUpdates = [];
+        $conn = Warranty_model::getConnectionResolver()->connection();
+        $schema = $conn->getSchemaBuilder();
+        $hasAgeFields = $schema->hasColumn('warranty', 'age_years')
+            && $schema->hasColumn('warranty', 'age_bucket')
+            && $schema->hasColumn('warranty', 'age_source')
+            && $schema->hasColumn('warranty', 'age_reference_date');
+
+        $select = 'warranty.id as id, warranty.serial_number as serial_number, warranty.est_mfg_date as est_mfg_date, warranty.purchase_date as purchase_date';
+        if ($hasAgeFields) {
+            $select .= ', warranty.age_years as age_years, warranty.age_bucket as age_bucket, warranty.age_source as age_source, warranty.age_reference_date as age_reference_date';
+        }
+
+        $items = Warranty_model::selectRaw($select)
+            ->filter()
+            ->get()
+            ->toArray();
+
+        $serials = array_values(array_unique(array_filter(array_column($items, 'serial_number'))));
+        $applecareStartDates = $this->getApplecareStartDateMap($serials);
 
         $now = date_create();
-        foreach(Warranty_model::select('est_mfg_date','purchase_date')->filter()->get()->toArray() as $item){
+        foreach ($items as $item) {
+            $computed = $this->resolveWarrantyAgeData($item, $applecareStartDates, $now);
+            $bucket = $computed['age_bucket'];
 
-            // Check that est mfg date is null or unknown and that we have a purchase date
-            if((is_null($item['est_mfg_date']) || $item['est_mfg_date'] == "Unknown") && !is_null($item['purchase_date'])){
-                // Use purchase date as mfg date
-                $item['est_mfg_date'] = $item['purchase_date'];
-            }
+            $ages[$bucket] = $ages[$bucket] ?? 0;
+            $ages[$bucket]++;
 
-            // Check if est mfg date is valid
-            if(!is_null($item['est_mfg_date']) && ! $est_mfg_date = date_create($item['est_mfg_date'])){
-                continue;
-            }
-
-            if($interval = date_diff($now, $est_mfg_date)){
-                $age = (int) $interval->format('%y');
-                $ages[$age] = $ages[$age] ?? 0;
-                $ages[$age]++;
+            if ($hasAgeFields && (
+                (isset($item['age_years']) ? (string) $item['age_years'] : null) !== (isset($computed['age_years']) ? (string) $computed['age_years'] : null) ||
+                ($item['age_bucket'] ?? null) !== $computed['age_bucket'] ||
+                ($item['age_source'] ?? null) !== $computed['age_source'] ||
+                ($item['age_reference_date'] ?? null) !== $computed['age_reference_date']
+            )) {
+                $pendingUpdates[$item['id']] = [
+                    'age_years' => $computed['age_years'],
+                    'age_bucket' => $computed['age_bucket'],
+                    'age_source' => $computed['age_source'],
+                    'age_reference_date' => $computed['age_reference_date'],
+                ];
             }
         }
 
-        ksort($ages);
+        // Persist derived age data so listing filters match widget buckets exactly.
+        if ($hasAgeFields) {
+            foreach ($pendingUpdates as $id => $updateData) {
+                Warranty_model::where('id', $id)->update($updateData);
+            }
+        }
 
-        foreach($ages as $label => $value){
-            if ($label == 0){
+        $unknownCount = $ages['Unknown'] ?? 0;
+        unset($ages['Unknown']);
+        ksort($ages, SORT_NUMERIC);
+
+        foreach ($ages as $label => $value) {
+            if ((int) $label === 0) {
                 $label = '<1';
             }
-            $out[] = ['label' => $label, 'count' => $value];
+            $out[] = ['label' => (string) $label, 'count' => $value];
+        }
+
+        if ($unknownCount > 0) {
+            $out[] = ['label' => 'Unknown', 'count' => $unknownCount];
         }
 
         jsonView($out);
     }
 
-    // Get client detail widget data
-    public function report($serial_number = '')
+    /**
+     * Return a map of serial_number => earliest AppleCare coverage start date.
+     *
+     * @param array $serials
+     * @return array
+     */
+    private function getApplecareStartDateMap(array $serials)
     {
-        jsonView(
-            Warranty_model::where('warranty.serial_number', $serial_number)
-                ->filter()
-                ->first()
-                ->toArray()
-        );
+        $startDates = [];
+        if (empty($serials)) {
+            return $startDates;
+        }
+
+        $conn = Warranty_model::getConnectionResolver()->connection();
+        $schema = $conn->getSchemaBuilder();
+        if (! $schema->hasTable('applecare') || ! $schema->hasColumn('applecare', 'startDateTime')) {
+            return $startDates;
+        }
+
+        $applecareQuery = $conn->table('applecare')
+            ->select('serial_number')
+            ->selectRaw('MIN(startDateTime) as start_date')
+            ->whereIn('serial_number', $serials)
+            ->whereNotNull('startDateTime');
+
+        foreach ($applecareQuery->groupBy('serial_number')->get() as $row) {
+            $startDates[$row->serial_number] = $row->start_date;
+        }
+
+        return $startDates;
+    }
+
+    /**
+     * Return a map of serial_number => warranty status/end_date from AppleCare.
+     * Uses an active AppleCare plan when present, otherwise falls back to primary/latest.
+     *
+     * @param array $serials
+     * @return array
+     */
+    private function getApplecareCurrentCoverageMap(array $serials)
+    {
+        $coverageMap = [];
+        if (empty($serials)) {
+            return $coverageMap;
+        }
+
+        $conn = Warranty_model::getConnectionResolver()->connection();
+        $schema = $conn->getSchemaBuilder();
+        if (! $schema->hasTable('applecare')
+            || ! $schema->hasColumn('applecare', 'status')
+            || ! $schema->hasColumn('applecare', 'isCanceled')
+            || ! $schema->hasColumn('applecare', 'endDateTime')) {
+            return $coverageMap;
+        }
+
+        $selectColumns = ['serial_number', 'status', 'isCanceled', 'endDateTime', 'paymentType', 'description'];
+        if ($schema->hasColumn('applecare', 'is_primary')) {
+            $selectColumns[] = 'is_primary';
+        }
+
+        $rowsBySerial = [];
+        foreach ($conn->table('applecare')->select($selectColumns)->whereIn('serial_number', $serials)->get() as $row) {
+            if (empty($row->serial_number)) {
+                continue;
+            }
+            $rowsBySerial[$row->serial_number][] = (array) $row;
+        }
+
+        $today = date('Y-m-d');
+        foreach ($rowsBySerial as $serial => $rows) {
+            $activeRows = [];
+            $primaryRow = null;
+            $latestRow = null;
+            $latestEndDate = null;
+
+            foreach ($rows as $row) {
+                $status = strtoupper($row['status'] ?? '');
+                $isCanceled = !empty($row['isCanceled']);
+                $endDate = !empty($row['endDateTime']) ? date('Y-m-d', strtotime($row['endDateTime'])) : null;
+
+                if ($status === 'ACTIVE' && ! $isCanceled && $endDate && $endDate >= $today) {
+                    $activeRows[] = $row;
+                }
+                if (isset($row['is_primary']) && (int) $row['is_primary'] === 1) {
+                    $primaryRow = $row;
+                }
+                if ($endDate && ($latestEndDate === null || $endDate > $latestEndDate)) {
+                    $latestEndDate = $endDate;
+                    $latestRow = $row;
+                } elseif ($latestRow === null) {
+                    $latestRow = $row;
+                }
+            }
+
+            if (!empty($activeRows)) {
+                usort($activeRows, function ($a, $b) {
+                    $aEnd = !empty($a['endDateTime']) ? date('Y-m-d', strtotime($a['endDateTime'])) : '1970-01-01';
+                    $bEnd = !empty($b['endDateTime']) ? date('Y-m-d', strtotime($b['endDateTime'])) : '1970-01-01';
+                    return strcmp($bEnd, $aEnd);
+                });
+                $selectedRow = $activeRows[0];
+            } elseif ($primaryRow) {
+                $selectedRow = $primaryRow;
+            } else {
+                $selectedRow = $latestRow;
+            }
+
+            if ($selectedRow) {
+                $coverageMap[$serial] = $this->mapApplecareRowToWarrantyFields($selectedRow);
+            }
+        }
+
+        return $coverageMap;
+    }
+
+    /**
+     * Convert an AppleCare row to warranty status/end_date values.
+     *
+     * @param array $row
+     * @return array
+     */
+    private function mapApplecareRowToWarrantyFields(array $row)
+    {
+        $today = date('Y-m-d');
+        $status = strtoupper($row['status'] ?? '');
+        $isCanceled = !empty($row['isCanceled']);
+        $endDate = !empty($row['endDateTime']) ? date('Y-m-d', strtotime($row['endDateTime'])) : null;
+        $paymentType = strtoupper((string) ($row['paymentType'] ?? ''));
+        $description = strtoupper((string) ($row['description'] ?? ''));
+
+        $isActive = $status === 'ACTIVE' && ! $isCanceled && $endDate && $endDate >= $today;
+        if ($isActive) {
+            if (strpos($paymentType, 'LIMITED') !== false || strpos($description, 'LIMITED') !== false) {
+                $warrantyStatus = 'Limited Warranty';
+            } elseif (strpos($paymentType, 'APPLECARE') !== false || strpos($description, 'APPLECARE') !== false) {
+                $warrantyStatus = 'AppleCare';
+            } else {
+                $warrantyStatus = 'Supported';
+            }
+        } elseif ($endDate && $endDate < $today) {
+            $warrantyStatus = 'Expired';
+        } else {
+            $warrantyStatus = 'Unknown';
+        }
+
+        return [
+            'status' => $warrantyStatus,
+            'end_date' => $endDate,
+        ];
+    }
+
+    /**
+     * Resolve age fields from AppleCare/Warranty dates.
+     *
+     * @param array $item
+     * @param array $applecareStartDates
+     * @param \DateTime $now
+     * @return array
+     */
+    private function resolveWarrantyAgeData(array $item, array $applecareStartDates, DateTime $now)
+    {
+        $serialNumber = $item['serial_number'] ?? null;
+        $sourceDate = null;
+        $ageSource = 'none';
+
+        if ($serialNumber && !empty($applecareStartDates[$serialNumber])) {
+            $sourceDate = $applecareStartDates[$serialNumber];
+            $ageSource = 'applecare_start_date';
+        } elseif (!empty($item['est_mfg_date']) && $item['est_mfg_date'] !== 'Unknown') {
+            $sourceDate = $item['est_mfg_date'];
+            $ageSource = 'est_mfg_date';
+        } elseif (!empty($item['purchase_date']) && $item['purchase_date'] !== 'Unknown') {
+            $sourceDate = $item['purchase_date'];
+            $ageSource = 'purchase_date';
+        }
+
+        if (!$sourceDate || !$sourceDateObj = date_create($sourceDate)) {
+            return [
+                'age_years' => null,
+                'age_bucket' => 'Unknown',
+                'age_source' => 'none',
+                'age_reference_date' => null,
+            ];
+        }
+
+        $interval = date_diff($now, $sourceDateObj);
+        $ageYears = (int) $interval->format('%y');
+
+        return [
+            'age_years' => $ageYears,
+            'age_bucket' => (string) $ageYears,
+            'age_source' => $ageSource,
+            'age_reference_date' => $sourceDateObj->format('Y-m-d'),
+        ];
     }
 } // END class Warranty_module
