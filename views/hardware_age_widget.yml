@@ -3,5 +3,7 @@ widget_id: ware-age-widge
 api_url: /module/warranty/age
 i18n_title: warranty.age
 icon: fa-clock-o
-label_modifier: label + ' ' + i18n.t('date.year')
+label_modifier: "label === 'Unknown' ? label : label + ' ' + i18n.t('date.year')"
 listing_link: /show/listing/warranty/warranty
+search_component: "('device_age_' + (e.data.label === '<1' ? '0' : e.data.label))"
+i18n_tooltip: warranty.tooltips.hardware_age

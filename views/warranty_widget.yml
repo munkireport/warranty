@@ -6,3 +6,4 @@ icon: fa-umbrella
 listing_link: /show/listing/warranty/warranty
 search_key: computer_name
 badge: status
+i18n_tooltip: warranty.tooltips.expiring_next_month

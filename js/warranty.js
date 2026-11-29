@@ -22,10 +22,45 @@ warrantyStatusFormat = function(colNumber, row){
     }
 }
 
+var warrantyAgeBucketFormat = function(colNumber, row){
+    var col = $('td:eq('+colNumber+')', row),
+        colvar = col.text();
+
+    if (colvar === "Unknown" || colvar === "") {
+        col.text("Unknown");
+        return;
+    }
+
+    if (colvar === "0") {
+        col.text("<1");
+        return;
+    }
+}
+
+var warrantyAgeBucketFilter = function(colNumber, d){
+    var match = d.search.value.match(/^device_age_(.+)$/);
+    if (!match) {
+        return;
+    }
+
+    var bucket = match[1];
+    if (bucket === 'Unknown') {
+        // Backend Tablequery uses exact matching for column search values.
+        d.columns[colNumber].search.value = 'Unknown';
+        d.columns[colNumber].search.regex = false;
+        d.columns[colNumber].search.smart = true;
+    } else {
+        d.columns[colNumber].search.value = '= ' + bucket;
+        d.columns[colNumber].search.regex = false;
+        d.columns[colNumber].search.smart = true;
+    }
+    d.search.value = '';
+}
+
 var warrantyCheckStatus = function(colNumber, row){
     var cell = $('td:eq('+colNumber+')', row);
     var date = cell.text();
-    var warranty_status_col = $('td:eq('+(colNumber-3)+')', row);
+    var warranty_status_col = $('td:eq('+(colNumber-4)+')', row);
     var warranty_status = warranty_status_col.text();
 
     if (date && date != "" && date != "Unknown"){
@@ -47,7 +82,7 @@ var warrantyCheckStatus = function(colNumber, row){
             warranty_status_col.html('<span class="label label-danger">'+i18n.t('warranty.expired_listing')+'</span>');
         } else if (end_date >= current_date){
             // Format warranty status
-            var warranty_status_col = $('td:eq('+(colNumber-3)+')', row);
+            var warranty_status_col = $('td:eq('+(colNumber-4)+')', row);
             warranty_status_col.html('<span class="label label-success">'+warranty_status.charAt(0).toUpperCase() + warranty_status.slice(1)+'</span>');
         }
 
@@ -94,7 +129,7 @@ var warrantyDateToMoment = function(col, row){
     // Process warranty expired from est mfg or purchase date
     if (warranty_date){
 
-        var warranty_status_col = $('td:eq('+(col-2)+')', row);
+        var warranty_status_col = $('td:eq('+(col-3)+')', row);
         var warranty_status = warranty_status_col.text();
 
         var est_mfg_date = new Date(warranty_date).getTime();

@@ -21,5 +21,10 @@
         "warrantyinfo": "Comptes pris en charge, Vintage, Obsolètes et état du support inconnu",
         "warrentysupportstatus": "Etat de la garantie du support"
     },
-    "widget_title": "Garantie Matériel"
+    "widget_title": "Garantie Matériel",
+    "tooltips": {
+        "hardware_age": "Âge depuis le début AppleCare le plus tôt, sinon date de fab./achat estimée. Inconnu sans date.",
+        "hardware_warranty": "Répartition des états de garantie.",
+        "expiring_next_month": "Garanties expirant au cours du prochain mois."
+    }
 }
