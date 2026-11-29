@@ -6,53 +6,95 @@ import sys
 import glob
 import plistlib
 import time
+import json
+import re
+import sqlite3
+import shutil
+import tempfile
+from datetime import datetime
 
 sys.path.insert(0, '/usr/local/munkireport')
 
 from munkilib import FoundationPlist
 
+def get_user_homes():
+    homes = []
+    cmd = ['/usr/bin/dscl', '.', '-readall', '/Users', 'NFSHomeDirectory']
+    proc = subprocess.Popen(cmd, shell=False, bufsize=-1,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    (output, unused_error) = proc.communicate()
+    for user in output.decode().split('\n'):
+        if 'NFSHomeDirectory' in user and '/var/empty' not in user:
+            home = user.replace("NFSHomeDirectory: ", "").strip()
+            if home and ' ' not in home:
+                homes.append(home)
+    return homes
+
+def _is_person_home(home):
+    if not home or not home.startswith('/Users/'):
+        return False
+    name = os.path.basename(home.rstrip('/'))
+    if not name or name in ('Shared', 'Guest') or name.startswith('.'):
+        return False
+    return os.path.isdir(home)
+
+def get_hardware_serial():
+    try:
+        proc = subprocess.Popen(
+            ['/usr/sbin/ioreg', '-rd1', '-c', 'IOPlatformExpertDevice'],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        output, _ = proc.communicate()
+        for line in output.decode('utf-8', 'ignore').splitlines():
+            if 'IOPlatformSerialNumber' in line:
+                return line.split('=', 1)[-1].strip().strip('"')
+    except Exception:
+        pass
+    return ''
+
+def get_machine_model():
+    """Hardware model id (e.g. Mac16,1) for matching NewDeviceOutreach warranty plists."""
+    try:
+        proc = subprocess.Popen(
+            ['/usr/sbin/sysctl', '-n', 'hw.model'],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        output, _ = proc.communicate()
+        return output.decode('utf-8', 'ignore').strip()
+    except Exception:
+        return ''
+
 def get_warranty_plist():
 
     plists = glob.glob('/Users/*/Library/Application Support/com.apple.NewDeviceOutreach/*_Warranty.plist')
+    if not plists:
+        plists = glob.glob('/Users/*/Library/Application Support/com.apple.NewDeviceOutreach/Warranty.plist')
 
     # Check if we have data
     if len(plists) == 0:
         return ""
 
+    # Prefer plists whose deviceImageUrl contains this Mac's model (multi-user homes).
+    # Apple does not store the serial in a usable way in these plists.
     machine_model = get_machine_model()
-
     matched_plists = []
-    plist = ""
+    if machine_model:
+        for plist_path in plists:
+            try:
+                warranty_plist_data = FoundationPlist.readPlist(plist_path)
+            except Exception:
+                continue
+            device_info = warranty_plist_data.get('deviceInfo') if isinstance(warranty_plist_data, dict) else None
+            if not isinstance(device_info, dict):
+                continue
+            image_url = device_info.get('deviceImageUrl') or ''
+            if machine_model in str(image_url):
+                matched_plists.append(plist_path)
 
-    # Check each plist to match plist to the current Mac
-    # Not the best as Apple does not store the serial number
-    # in the plist in a usable way, so we match on machine model
-    for plist in plists:
-
-        warranty_plist_data = FoundationPlist.readPlist(plist)
-        if "deviceInfo" in warranty_plist_data and "deviceImageUrl" in warranty_plist_data["deviceInfo"]:
-            if machine_model in warranty_plist_data["deviceInfo"]["deviceImageUrl"]:
-                matched_plists.append(plist)
-
-    # Get the latest touched plist, if matched to machine model
     if matched_plists:
-        latest_plist = max(matched_plists, key=os.path.getctime)
-    elif plist != "":
-        latest_plist = max(plists, key=os.path.getctime)
-    else:
-        return ""
+        return max(matched_plists, key=os.path.getctime)
 
-    return latest_plist
-
-def get_machine_model():
-
-    cmd = ["/usr/sbin/sysctl","-n","hw.model"]
-    proc = subprocess.Popen(cmd, shell=False, bufsize=-1,
-                            stdin=subprocess.PIPE,
-                            stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-    (output, unused_error) = proc.communicate()
-
-    return output.decode().strip()
+    # Fallback: newest plist (previous local behaviour)
+    return max(plists, key=os.path.getctime)
 
 def process_warranty(warranty_plist):
 
@@ -86,16 +128,151 @@ def process_warranty(warranty_plist):
 
     return out
 
+def _coverage_end_epoch(data):
+    section = data.get('settingsCoverageSection') or {}
+    offer = section.get('offer') or {}
+    exp = offer.get('expiration')
+    if exp not in (None, '', '0'):
+        try:
+            return str(int(exp))
+        except (TypeError, ValueError):
+            pass
+    text = section.get('coverageExpirationLabel') or ''
+    match = re.search(r'(\d{1,2} \w+ \d{4})', text)
+    if match:
+        for fmt in ('%d %B %Y', '%d %b %Y'):
+            try:
+                return str(int(datetime.strptime(match.group(1), fmt).timestamp()))
+            except ValueError:
+                continue
+    return None
+
+def process_coverage_json(path):
+    with open(path, 'r') as handle:
+        data = json.load(handle)
+    out = {}
+    path_parts = path.split('/Users/', 1)
+    if len(path_parts) > 1:
+        out['prefpath'] = path_parts[1].split('/Library/', 1)[0]
+
+    label = data.get('coverageLabel') or 'Unknown'
+    label_l = label.lower()
+    if 'expir' in label_l:
+        out['status'] = 'Expired'
+        out['covered'] = 0
+    elif 'applecare' in label_l:
+        out['status'] = 'AppleCare'
+        out['covered'] = 1
+    elif 'limited' in label_l:
+        out['status'] = 'Limited Warranty'
+        out['covered'] = 1
+    else:
+        out['status'] = label
+        out['covered'] = 1
+
+    epoch = _coverage_end_epoch(data)
+    if epoch:
+        out['coverage_end_date'] = epoch
+    return out
+
+def get_coverage_json():
+    """macOS 27+ stores coverage in coverageDetails/{serial}.json instead of *_Warranty.plist."""
+    serial = get_hardware_serial()
+    paths = glob.glob('/Users/*/Library/Application Support/com.apple.NewDeviceOutreach/caches/coverageDetails/*.json')
+    if not serial:
+        return None
+    for path in paths:
+        if os.path.splitext(os.path.basename(path))[0] == serial:
+            try:
+                return process_coverage_json(path)
+            except Exception:
+                return None
+    return None
+
+def _icloud_from_accounts_db(home):
+    db = os.path.join(home, 'Library/Accounts/Accounts4.sqlite')
+    if not os.path.isfile(db):
+        db = os.path.join(home, 'Library/Accounts/Accounts3.sqlite')
+        if not os.path.isfile(db):
+            return 0
+    tmpdir = tempfile.mkdtemp(prefix='mr-warranty-')
+    con = None
+    try:
+        for ext in ('', '-wal', '-shm'):
+            src = db + ext
+            if os.path.isfile(src):
+                shutil.copy2(src, os.path.join(tmpdir, os.path.basename(src)))
+        con = sqlite3.connect(os.path.join(tmpdir, os.path.basename(db)))
+        row = con.execute("""
+            SELECT ZAUTHENTICATED, ZACTIVE
+            FROM ZACCOUNT
+            WHERE ZACCOUNTTYPE = (
+                SELECT Z_PK FROM ZACCOUNTTYPE
+                WHERE ZIDENTIFIER = 'com.apple.account.AppleAccount'
+            )
+            ORDER BY ZAUTHENTICATED DESC, ZACTIVE DESC
+            LIMIT 1
+        """).fetchone()
+        if row and (row[0] or row[1]):
+            return 1
+        return 0
+    except Exception:
+        return 0
+    finally:
+        if con is not None:
+            try:
+                con.close()
+            except Exception:
+                pass
+        shutil.rmtree(tmpdir, ignore_errors=True)
+
+def _mobileme_accounts(pl):
+    """Return the Accounts array, or [] when the key is missing (macOS 27 leftover plists)."""
+    try:
+        accounts = pl.get("Accounts")
+    except (KeyError, TypeError, AttributeError):
+        accounts = None
+    return accounts or []
+
 def get_icloud_state():
 
     # We're checking for an iCloud log in because Apple requires this for automated on Mac warranty lookups
     plists = glob.glob('/Users/*/Library/Preferences/MobileMeAccounts.plist')
+    saw_mobileme_account = False
 
-    # Check if we have data
-    if len(plists) == 0:
+    for plist in plists:
+        try:
+            pl = FoundationPlist.readPlist(plist)
+            for account in _mobileme_accounts(pl):
+                saw_mobileme_account = True
+                if account.get('LoggedIn') == True:
+                    return 1
+                # Newer macOS may omit LoggedIn; the iCloud script treats
+                # a present account as signed in unless LoggedIn is false.
+                if 'LoggedIn' not in account:
+                    return 1
+        except Exception:
+            continue
+
+    # MobileMeAccounts still exists: do not override an explicit sign-out
+    # with leftover Accounts4 / Finder state.
+    if saw_mobileme_account:
         return 0
-    else:
-        return 1
+
+    for home in get_user_homes():
+        if not _is_person_home(home):
+            continue
+        if _icloud_from_accounts_db(home):
+            return 1
+        finder = os.path.join(home, 'Library/Preferences/com.apple.finder.plist')
+        if os.path.isfile(finder):
+            try:
+                pl = FoundationPlist.readPlist(finder)
+                if pl.get('FXICloudLoggedIn') == True:
+                    return 1
+            except Exception:
+                continue
+    return 0
 
 def to_bool(s):
     if s == True:
@@ -109,10 +286,19 @@ def main():
 
     result = dict()
 
-    # Get the latest warranty plist
+    # Get the latest warranty plist (pre-macOS 27)
     warranty_plist = get_warranty_plist()
     if warranty_plist != "":
-        result = process_warranty(warranty_plist)
+        try:
+            result = process_warranty(warranty_plist)
+        except Exception:
+            result = dict()
+
+    # macOS 27+ uses coverageDetails JSON instead of *_Warranty.plist
+    if not result.get('status') and not result.get('coverage_end_date'):
+        coverage = get_coverage_json()
+        if coverage:
+            result = coverage
 
     result["icloud_logged_in"] = get_icloud_state()
 
@@ -122,9 +308,11 @@ def main():
 
     # Check if we need to do weekly re-process of warranty info
     if os.path.isfile(output_plist):
-        with open(output_plist, 'rb') as infile:
-            cache_plist = plistlib.load(infile)
-        infile.close()
+        try:
+            with open(output_plist, 'rb') as infile:
+                cache_plist = plistlib.load(infile)
+        except Exception:
+            cache_plist = {}
 
         # Check if we need to add, update, or keep the timestamp of the last run
         if "timestamp" not in cache_plist:

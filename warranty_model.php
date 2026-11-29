@@ -13,5 +13,9 @@ class Warranty_model extends Eloquent
       'status',
       'est_mfg_date',
       'icloud_logged_in',
+      'age_years',
+      'age_bucket',
+      'age_source',
+      'age_reference_date',
     ];
 }
