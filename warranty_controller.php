@@ -16,11 +16,7 @@ class Warranty_controller extends Module_controller
 
     public function admin()
     {
-        if (! $this->authorized('global')) {
-            die('You need to be admin');
-        }
-
-        require $this->module_path . '/warranty_upload.php';
+require $this->module_path . '/warranty_upload.php';
         $uploader = new Warranty_upload;
         $obj = new View();
         $obj->view('admin_form', ['result' => $uploader->handleUpload()], $this->module_path . '/views/');
@@ -28,11 +24,7 @@ class Warranty_controller extends Module_controller
 
     public function update_status()
     {
-        if (! $this->authorized('global')) {
-            jsonView(['error' => 'Not authorized'], 403);
-            return;
-        }
-        if (isset($_SERVER['REQUEST_METHOD']) && $_SERVER['REQUEST_METHOD'] !== 'POST') {
+if (isset($_SERVER['REQUEST_METHOD']) && $_SERVER['REQUEST_METHOD'] !== 'POST') {
             jsonView(['error' => 'POST required'], 405);
             return;
         }
@@ -201,11 +193,7 @@ class Warranty_controller extends Module_controller
      */
     public function fix_no_applecare_mismatches()
     {
-        if (! $this->authorized('global')) {
-            jsonView(['success' => false, 'message' => 'Not authorized'], 403);
-            return;
-        }
-        if (isset($_SERVER['REQUEST_METHOD']) && $_SERVER['REQUEST_METHOD'] !== 'POST') {
+if (isset($_SERVER['REQUEST_METHOD']) && $_SERVER['REQUEST_METHOD'] !== 'POST') {
             jsonView(['success' => false, 'message' => 'POST required'], 405);
             return;
         }
@@ -318,11 +306,7 @@ class Warranty_controller extends Module_controller
      */
     public function rebuild_age_fields()
     {
-        if (! $this->authorized('global')) {
-            jsonView(['success' => false, 'message' => 'Not authorized'], 403);
-            return;
-        }
-        if (isset($_SERVER['REQUEST_METHOD']) && $_SERVER['REQUEST_METHOD'] !== 'POST') {
+if (isset($_SERVER['REQUEST_METHOD']) && $_SERVER['REQUEST_METHOD'] !== 'POST') {
             jsonView(['success' => false, 'message' => 'POST required'], 405);
             return;
         }
