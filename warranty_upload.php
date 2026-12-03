@@ -63,6 +63,10 @@ class Warranty_upload
 
     private function _updateEntry($entry)
     {
+        if (! authorized_for_serial($entry['serial_number'])) {
+            return false;
+        }
+
         $warranty = Warranty_model::firstOrNew(['serial_number' => $entry['serial_number']]);
         $warranty->purchase_date = $entry['purchase_date'];
         $warranty->end_date = $entry['end_date'];
@@ -76,10 +80,13 @@ class Warranty_upload
 
     private function _convertFileToCsv($file)
     {
+        // PHP 8.4+ deprecates str_getcsv() without an explicit escape argument
         $csv = array_map(
-    		fn($line) => str_getcsv($line, ',', '"', ''),
-    		file($file)
-		);        
+            function ($line) {
+                return str_getcsv($line, ',', '"', '');
+            },
+            file($file)
+        );
         array_walk($csv, function(&$a) use ($csv) {
             $a = array_combine($csv[0], $a);
         });
