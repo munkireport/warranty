@@ -21,5 +21,10 @@
         "warrantyinfo": "Anzahl Unterstützt, Vintage, Obsolet und Unbekannter Support-Status",
         "warrentysupportstatus": "Garantieabdeckungsstatus"
     },
-    "widget_title": "Hardwaregarantie"
+    "widget_title": "Hardwaregarantie",
+    "tooltips": {
+        "hardware_age": "Alter aus frühestem AppleCare-Start, sonst geschätztem Fertigungs-/Kaufdatum. Unbekannt ohne Datum.",
+        "hardware_warranty": "Verteilung der Garantie-Statuswerte.",
+        "expiring_next_month": "Garantien, die innerhalb des nächsten Monats ablaufen."
+    }
 }

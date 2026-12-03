@@ -1,6 +1,6 @@
 <div class="col-lg-4">
     <h4><i class="fa fa-umbrella"></i> <span data-i18n="warranty.warranty"></span></h4>
-    <table>
+    <table class="table table-condensed table-striped">
         <tr>
             <th data-i18n="warranty.coverage"></th><td class="mr-warranty_status"></td>
         </tr>
@@ -17,32 +17,37 @@
 $(document).on('appReady', function(e, lang) {
     $.getJSON( appUrl + '/module/warranty/report/' + serialNumber, function( data ) {
 
+        var warranty_mfg_purchase_date = false;
+        var shouldFetchEstimate = false;
+        var allowUnknownEstimate = false;
+
         // Check if est mfg date is more than 4 years ago and status is blanks, warranty has expired if it is
         if (data.est_mfg_date && data.est_mfg_date != "" ){
-
-            var warranty_mfg_purchase_date = data.est_mfg_date;
+            warranty_mfg_purchase_date = data.est_mfg_date;
             $('.mr-manufacture_date').text(data.est_mfg_date);
 
         // If mfg date is blank, use purchase date
         } else if (data.purchase_date && data.purchase_date != "" && data.purchase_date != "Unknown"){
-            var warranty_mfg_purchase_date = data.purchase_date;
-
-            // Get estimate_manufactured_date using dynamic date
-            $.getJSON( appUrl + '/module/warranty/estimate_manufactured_date/' + serialNumber, function( data ) {
-                // Make sure we have a valid date
-                if (data.date != "1970-01-01"){
-                    $('.mr-manufacture_date').text(data.date);
-                }
-            });
+            warranty_mfg_purchase_date = data.purchase_date;
+            shouldFetchEstimate = true;
+            allowUnknownEstimate = true;
 
         } else {
-            var warranty_mfg_purchase_date = false;
+            shouldFetchEstimate = true;
+        }
 
+        if (shouldFetchEstimate) {
             // Get estimate_manufactured_date using dynamic date
-            $.getJSON( appUrl + '/module/warranty/estimate_manufactured_date/' + serialNumber, function( data ) {
-                // Make sure we have a valid date
-                if (data.date != "Unknown" && data.date != "1970-01-01"){
-                    $('.mr-manufacture_date').text(data.date);
+            $.getJSON( appUrl + '/module/warranty/estimate_manufactured_date/' + serialNumber, function( estimateData ) {
+                // Keep previous behavior for each branch:
+                // - known purchase date: only reject 1970-01-01
+                // - unknown purchase date: reject Unknown and 1970-01-01
+                if (allowUnknownEstimate) {
+                    if (estimateData.date != "1970-01-01"){
+                        $('.mr-manufacture_date').text(estimateData.date);
+                    }
+                } else if (estimateData.date != "Unknown" && estimateData.date != "1970-01-01"){
+                    $('.mr-manufacture_date').text(estimateData.date);
                 }
             });
         }
@@ -59,9 +64,7 @@ $(document).on('appReady', function(e, lang) {
         }
 
         // Don't show Unknown or matching mfg date
-        if (data.purchase_date === data.est_mfg_date){
-            $('.mr-purchase_date').text("");
-        } else if (data.purchase_date != "Unknown"){
+        if (data.purchase_date != "Unknown"){
             $('.mr-purchase_date').text(data.purchase_date);
         }
 

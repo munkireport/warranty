@@ -1,4 +1,4 @@
-i18n_title: warranty.report
+i18n_title: warranty.warranty
 js_link: module/warranty/js/warranty
 table:
   - column: machine.computer_name
@@ -8,6 +8,7 @@ table:
     i18n_header: serial
   - {i18n_header: username, column: reportdata.long_username}
   - {i18n_header: warranty.status, column: warranty.status, formatter: warrantyStatusFormat}
+  - {i18n_header: warranty.age, column: warranty.age_bucket, formatter: warrantyAgeBucketFormat, filter: warrantyAgeBucketFilter}
   - {i18n_header: warranty.purchased, column: warranty.purchase_date, formatter: warrantyPurchasedDateToMoment}
   - {i18n_header: warranty.est_manufacture_date, column: warranty.est_mfg_date, formatter: warrantyDateToMoment}
   - {i18n_header: warranty.expires, column: warranty.end_date, formatter: warrantyCheckStatus}

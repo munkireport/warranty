@@ -33,5 +33,10 @@
         "warrantyinfo": "Counts Supported, Vintage, Obsolete, and Unknown support status",
         "warrentysupportstatus": "Warranty Support Status"
     },
-    "widget_title": "Hardware Warranty"
+    "widget_title": "Hardware Warranty",
+    "tooltips": {
+        "hardware_age": "Age from earliest AppleCare start, else est. manufacture/purchase date. Unknown if no usable date.",
+        "hardware_warranty": "Warranty status distribution.",
+        "expiring_next_month": "Warranties expiring within the next month."
+    }
 }

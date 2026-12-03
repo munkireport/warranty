@@ -6,3 +6,4 @@ icon: fa-umbrella
 listing_link: /show/listing/warranty/warranty
 search_key: status
 badge: count
+i18n_tooltip: warranty.tooltips.hardware_warranty
